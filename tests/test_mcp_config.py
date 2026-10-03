@@ -15,9 +15,11 @@ from unittest.mock import AsyncMock, patch
 
 import psutil
 import pytest
-from mcp_types import TextContent
+from mcp import ClientSession, MCPError
+from mcp_types import METHOD_NOT_FOUND, TextContent
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from pydantic import ConfigDict
+from typing_extensions import Unpack
 
 from fastmcp import Context, FastMCP
 from fastmcp.client.auth.bearer import BearerAuth
@@ -31,6 +33,7 @@ from fastmcp.client.transports import (
     StdioTransport,
     StreamableHttpTransport,
 )
+from fastmcp.client.transports.base import SessionKwargs, TransportOptions
 from fastmcp.mcp_config import (
     CanonicalMCPConfig,
     CanonicalMCPServerTypes,
@@ -114,6 +117,34 @@ class LegacyInMemoryStdioMCPServer(InMemoryStdioMCPServer):
 
     def to_transport(self) -> FastMCPTransport:
         return LegacyFastMCPTransport(mcp=self.mcp)
+
+
+class DiscoverRejectingFastMCPTransport(FastMCPTransport):
+    """In-memory transport whose backend falls back from auto to legacy."""
+
+    @asynccontextmanager
+    async def connect_session(
+        self,
+        *,
+        transport_options: TransportOptions | None = None,
+        **session_kwargs: Unpack[SessionKwargs],
+    ) -> AsyncIterator[ClientSession]:
+        async with super().connect_session(
+            transport_options=transport_options, **session_kwargs
+        ) as session:
+
+            async def _reject_discover(version: str) -> dict[str, Any]:
+                raise MCPError(code=METHOD_NOT_FOUND, message="Method not found")
+
+            session.send_discover = _reject_discover  # ty: ignore[invalid-assignment]
+            yield session
+
+
+class DiscoverRejectingInMemoryStdioMCPServer(InMemoryStdioMCPServer):
+    """In-memory config entry that discovers as legacy without legacy_only."""
+
+    def to_transport(self) -> FastMCPTransport:
+        return DiscoverRejectingFastMCPTransport(mcp=self.mcp)
 
 
 class TestConfigTransportEraNegotiation:
@@ -306,6 +337,227 @@ async def test_failed_known_legacy_backend_does_not_downgrade_healthy_backends()
         modern_era = await client.call_tool("modern_protocol_era", {})
 
     assert modern_era.data in MODERN_PROTOCOL_VERSIONS
+
+
+async def test_multi_server_connection_report_records_all_successful_backends():
+    config = MCPConfig(
+        mcpServers={
+            "alpha": InMemoryStdioMCPServer(mcp=_make_protocol_era_server("alpha")),
+            "beta": InMemoryStdioMCPServer(mcp=_make_protocol_era_server("beta")),
+        }
+    )
+
+    client = Client(config)
+    async with client:
+        pass
+
+    assert isinstance(client.transport, MCPConfigTransport)
+    report = client.transport.last_connection_report
+    assert report is not None
+    assert report.included == ("alpha", "beta")
+    assert report.skipped == ()
+    assert report.is_partial is False
+
+
+async def test_multi_server_connection_report_records_skipped_backends():
+    @asynccontextmanager
+    async def unavailable_lifespan(
+        server: FastMCP,
+    ) -> AsyncIterator[dict[str, Any]]:
+        if server.name == "unavailable":
+            raise RuntimeError("backend unavailable")
+        yield {}
+
+    healthy_a = _make_protocol_era_server("healthy_a")
+    healthy_c = _make_protocol_era_server("healthy_c")
+    unavailable = FastMCP("unavailable", lifespan=unavailable_lifespan)
+    config = MCPConfig(
+        mcpServers={
+            "a": InMemoryStdioMCPServer(mcp=healthy_a),
+            "b": InMemoryStdioMCPServer(mcp=unavailable),
+            "c": InMemoryStdioMCPServer(mcp=healthy_c),
+        }
+    )
+    transport = MCPConfigTransport(config)
+
+    async with Client(transport) as client:
+        result = await client.call_tool("c_add", {"a": 2, "b": 3})
+
+    assert result.data == 5
+    report = transport.last_connection_report
+    assert report is not None
+    assert report.included == ("a", "c")
+    assert report.skipped == ("b",)
+    assert report.is_partial is True
+
+
+async def test_multi_server_connection_report_records_multiple_skipped_backends():
+    @asynccontextmanager
+    async def unavailable_lifespan(
+        server: FastMCP,
+    ) -> AsyncIterator[dict[str, Any]]:
+        raise RuntimeError(f"{server.name} unavailable")
+        yield {}
+
+    config = MCPConfig(
+        mcpServers={
+            "healthy": InMemoryStdioMCPServer(mcp=_make_protocol_era_server("healthy")),
+            "bad_1": InMemoryStdioMCPServer(
+                mcp=FastMCP("bad_1", lifespan=unavailable_lifespan)
+            ),
+            "bad_2": InMemoryStdioMCPServer(
+                mcp=FastMCP("bad_2", lifespan=unavailable_lifespan)
+            ),
+        }
+    )
+    transport = MCPConfigTransport(config)
+
+    async with Client(transport) as client:
+        result = await client.call_tool("healthy_add", {"a": 2, "b": 3})
+
+    assert result.data == 5
+    report = transport.last_connection_report
+    assert report is not None
+    assert report.included == ("healthy",)
+    assert report.skipped == ("bad_1", "bad_2")
+    assert report.is_partial is True
+
+
+async def test_multi_server_connection_report_records_all_failed_attempt():
+    @asynccontextmanager
+    async def unavailable_lifespan(
+        server: FastMCP,
+    ) -> AsyncIterator[dict[str, Any]]:
+        raise RuntimeError(f"{server.name} unavailable")
+        yield {}
+
+    config = MCPConfig(
+        mcpServers={
+            "bad_1": InMemoryStdioMCPServer(
+                mcp=FastMCP("bad_1", lifespan=unavailable_lifespan)
+            ),
+            "bad_2": InMemoryStdioMCPServer(
+                mcp=FastMCP("bad_2", lifespan=unavailable_lifespan)
+            ),
+        }
+    )
+
+    transport = MCPConfigTransport(config)
+    with pytest.raises(ConnectionError, match="All MCP servers failed to connect"):
+        async with transport.connect_session():
+            pass
+
+    report = transport.last_connection_report
+    assert report is not None
+    assert report.included == ()
+    assert report.skipped == ("bad_1", "bad_2")
+    assert report.is_partial is True
+    assert transport._transports == []
+
+
+async def test_multi_server_connection_report_reconnect_clears_skipped_backends():
+    attempts = 0
+
+    @asynccontextmanager
+    async def unavailable_once_lifespan(
+        server: FastMCP,
+    ) -> AsyncIterator[dict[str, Any]]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError(f"{server.name} unavailable")
+        yield {}
+
+    recovering = FastMCP("recovering", lifespan=unavailable_once_lifespan)
+    config = MCPConfig(
+        mcpServers={
+            "healthy": InMemoryStdioMCPServer(mcp=_make_protocol_era_server("healthy")),
+            "recovering": InMemoryStdioMCPServer(mcp=recovering),
+        }
+    )
+    transport = MCPConfigTransport(config)
+    client = Client(transport)
+
+    async with client:
+        first_report = transport.last_connection_report
+
+    assert first_report is not None
+    assert first_report.included == ("healthy",)
+    assert first_report.skipped == ("recovering",)
+
+    async with client:
+        second_report = transport.last_connection_report
+
+    assert second_report is not None
+    assert second_report.included == ("healthy", "recovering")
+    assert second_report.skipped == ()
+    assert second_report.is_partial is False
+
+
+async def test_multi_server_connection_report_repeated_connection_does_not_accumulate():
+    config = MCPConfig(
+        mcpServers={
+            "alpha": InMemoryStdioMCPServer(mcp=_make_protocol_era_server("alpha")),
+            "beta": InMemoryStdioMCPServer(mcp=_make_protocol_era_server("beta")),
+        }
+    )
+    transport = MCPConfigTransport(config)
+    client = Client(transport)
+
+    async with client:
+        first_report = transport.last_connection_report
+
+    async with client:
+        second_report = transport.last_connection_report
+
+    assert first_report is not None
+    assert first_report.included == ("alpha", "beta")
+    assert first_report.skipped == ()
+    assert second_report is not None
+    assert second_report.included == ("alpha", "beta")
+    assert second_report.skipped == ()
+    assert second_report == first_report
+
+
+async def test_multi_server_connection_report_uses_final_fallback_pass():
+    transient_attempts = 0
+
+    @asynccontextmanager
+    async def unavailable_on_first_pass(
+        server: FastMCP,
+    ) -> AsyncIterator[dict[str, Any]]:
+        nonlocal transient_attempts
+        transient_attempts += 1
+        if transient_attempts == 1:
+            raise RuntimeError(f"{server.name} unavailable")
+        yield {}
+
+    transient = FastMCP("transient", lifespan=unavailable_on_first_pass)
+
+    @transient.tool
+    def ping() -> str:
+        return "pong"
+
+    config = MCPConfig(
+        mcpServers={
+            "modern": InMemoryStdioMCPServer(mcp=_make_protocol_era_server("modern")),
+            "legacy": DiscoverRejectingInMemoryStdioMCPServer(
+                mcp=_make_protocol_era_server("legacy")
+            ),
+            "transient": InMemoryStdioMCPServer(mcp=transient),
+        }
+    )
+    transport = MCPConfigTransport(config)
+
+    async with Client(transport) as client:
+        result = await client.call_tool("transient_ping", {})
+
+    assert result.data == "pong"
+    report = transport.last_connection_report
+    assert report is not None
+    assert report.included == ("modern", "legacy", "transient")
+    assert report.skipped == ()
+    assert report.is_partial is False
 
 
 @pytest.mark.parametrize(
